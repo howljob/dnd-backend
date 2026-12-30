@@ -1,5 +1,13 @@
 # DND Backend Handoff
 
+## 2026-12-30 — Новый боевой сервер
+
+- Прежний сервер потерян вместе с базой и `uploads`. Новый: код в `/opt/dnd-backend` (пользователь `dndhub`, systemd `dnd-backend`, порт 4000 закрыт снаружи), PostgreSQL 16 на самом сервере (база `dnd_hub`, роль `dndhub`), nginx проксирует `/api`, `/uploads`, `/ws/`, `/health`; `client_max_body_size 25m`. `.env` создан на сервере (секреты сгенерированы там же), `NODE_ENV=production`, `JWT_ACCESS_EXPIRES_IN=365d`, `CORS_ORIGINS` — адреса сайта.
+- Выкачен коммит `5ccee9d` (эта ветка): `npm ci`, `npm run migrate:up` (38 таблиц), `WIKI_ASSETS_DIR=/var/www/dnd/assets/wiki npm run wiki:import-reference`.
+- Бэкапы — см. пометку в начале `docs/backup-setup.md`. SMTP не настроен.
+
+---
+
 ## 2026-12-28 — Стол: 17 правок и доработок (ветка fix/table-bugs)
 
 - **Сцены и токены.** `mergeScenePatch`: список токенов заменяется целиком только при `tokensMode: 'replace'`; иначе патч сливается по id, новые id дописываются (раньше патч с новым токеном затирал весь список — отсюда «пропадающие токены»). Правки сцены и публикация — в транзакции с блокировкой строки (`withLockedScene`). Публикация — трёхстороннее слияние со снимком `publishBase` (`mergeForPublish`, `mergeTokensForPublish`): ход игры (позиции и хиты токенов игроков, рисунки, линейка, инициатива, музыка — `PUBLISH_LIVE_KEYS`) сохраняется, правки черновика доходят до игроков. Новые поля токена: `hideNoteIcon`, `z` (слой), `lifeState` (''|none|dying|dead), `imgScale/imgX/imgY` (кадрирование); игроку вместо чужих хитов уходит только `lifeMark`. Игроку не уходят черновик, `publishBase`, заготовки сцен и заметки мастера.

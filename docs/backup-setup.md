@@ -1,5 +1,11 @@
 # Бэкапы базы данных на проде — установка и проверка
 
+> **Состояние на 30 декабря 2026.** На новом боевом сервере Postgres стоит прямо в системе, а не в
+> docker-контейнере, поэтому там работает свой скрипт `/usr/local/bin/dnd-hub-backup.sh`
+> (`pg_dump` от имени `postgres` + архив `uploads`, cron 03:30 UTC, `/var/backups/dnd-hub`, 14 дней).
+> Скрипты `scripts/backup-db.sh` и `scripts/restore-db.sh` и текст ниже описывают вариант с контейнером
+> `dnd-postgres` — для сервера с Postgres в Docker.
+
 Прод: Ubuntu 24.04, Postgres 16 в docker-контейнере `dnd-postgres`,
 бэкенд — systemd-сервис `dnd-backend`, репозиторий развёрнут на сервере.
 
