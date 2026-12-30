@@ -198,7 +198,7 @@ test('библиотека стола: виды файлов, права, муз
   assert.equal(emptyList.json.items.length, 0);
 
   // Общая библиотека мастера: трек из другой его игры виден с scope=all (с названием игры),
-  // в обычном списке — нет; играть его можно, удалить из этой игры — нельзя.
+  // в обычном списке — нет; играть его можно и удалить прямо отсюда тоже можно (это файл самого мастера).
   const otherGame = await api('POST', '/api/games', {
     title: `Files other ${Date.now()}`,
     description: 'Другая игра мастера',
@@ -230,8 +230,28 @@ test('библиотека стола: виды файлов, права, муз
     target: 'published', patch: { music: { url: otherAudio.json.url, fileId: otherAudio.json.fileId, name: 'Таверна', playing: true } }
   }, master.token);
   assert.equal(playShared.json.scene.publishedState.music.url, otherAudio.json.url);
+  // Трек стоит музыкой и в «родной» игре — после удаления он должен пропасть из сцен обеих игр.
+  const otherBundle = unwrap((await api('GET', `/api/tabletop/games/${otherId}`, undefined, master.token)).json);
+  await api('PATCH', `/api/tabletop/games/${otherId}/scenes/${otherBundle.activeSceneId}`, {
+    target: 'published', patch: { music: { url: otherAudio.json.url, fileId: otherAudio.json.fileId, name: 'Таверна', playing: true } }
+  }, master.token);
+  // Игрок (не мастер) чужой файл удалить не может, даже зная его номер.
+  const delByPlayer = await api('DELETE', `/api/tabletop/games/${gameId}/files/${otherAudio.json.fileId}`, undefined, player.token);
+  assert.equal(delByPlayer.status, 403);
+  // Мастер удаляет свой трек из другой игры, не выходя из этой.
   const delForeign = await api('DELETE', `/api/tabletop/games/${gameId}/files/${otherAudio.json.fileId}`, undefined, master.token);
-  assert.equal(delForeign.status, 404, 'файл другой игры удалять отсюда нельзя');
+  assert.equal(delForeign.status, 200, 'свой файл из другой игры мастер может удалить отсюда');
+  assert.equal(delForeign.json.affectedGameIds, undefined, 'служебный список игр наружу не отдаётся');
+  const sharedAfter = await api('GET', `/api/tabletop/games/${gameId}/files?scope=all`, undefined, master.token);
+  assert.ok(!sharedAfter.json.items.some((f) => f.id === otherAudio.json.fileId), 'удалённый трек остался в общей библиотеке');
+  for (const gid of [gameId, otherId]) {
+    const b = unwrap((await api('GET', `/api/tabletop/games/${gid}`, undefined, master.token)).json);
+    const act = b.scenes.find((s) => s.id === b.activeSceneId);
+    assert.equal(act.publishedState.music.url, null, 'ссылка на удалённый трек осталась в сцене');
+    assert.equal(act.publishedState.music.playing, false);
+  }
+  const delAgain = await api('DELETE', `/api/tabletop/games/${gameId}/files/${otherAudio.json.fileId}`, undefined, master.token);
+  assert.equal(delAgain.status, 404);
   // Игрок общую библиотеку не видит.
   const byPlayerShared = await api('GET', `/api/tabletop/games/${gameId}/files?scope=all`, undefined, player.token);
   assert.equal(byPlayerShared.status, 403);

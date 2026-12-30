@@ -2,6 +2,7 @@ const express = require('express');
 const multer = require('multer');
 const { requireAuth } = require('../../middleware/auth.middleware');
 const tabletopController = require('./tabletop.controller');
+const { MAX_PORTRAIT_BYTES } = require('../profile/portrait-storage');
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -21,6 +22,16 @@ function multerErrorToJson(error, res) {
     code: tooLarge ? 'FILE_TOO_LARGE' : 'UPLOAD_FAILED',
     message: tooLarge ? 'File too large' : 'Upload failed'
   });
+}
+
+// Портрет персонажа за столом — те же ограничения, что и в мастерской персонажей.
+const uploadPortrait = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_PORTRAIT_BYTES, files: 1 }
+});
+
+function uploadPortraitFile(req, res, next) {
+  uploadPortrait.single('portrait')(req, res, (error) => (error ? multerErrorToJson(error, res) : next()));
 }
 
 function uploadMapFile(req, res, next) {
@@ -98,6 +109,18 @@ tabletopRouter.put(
   '/tabletop/games/:gameId/characters/:characterId/sheet',
   requireAuth,
   tabletopController.updateGameCharacterSheet
+);
+// Портрет в листе персонажа за столом: ставит и убирает владелец или мастер игры.
+tabletopRouter.post(
+  '/tabletop/games/:gameId/characters/:characterId/portrait',
+  requireAuth,
+  uploadPortraitFile,
+  tabletopController.uploadGameCharacterPortrait
+);
+tabletopRouter.delete(
+  '/tabletop/games/:gameId/characters/:characterId/portrait',
+  requireAuth,
+  tabletopController.deleteGameCharacterPortrait
 );
 tabletopRouter.get(
   '/tabletop/games/:gameId/events',

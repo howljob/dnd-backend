@@ -123,11 +123,25 @@ async function kickMembership(req, res) {
   }
 }
 
+async function setMembershipRole(req, res) {
+  try {
+    const membership = await membershipsService.setMembershipRole(req.auth, req.params.id, req.body);
+
+    return res.status(200).json({
+      ok: true,
+      membership
+    });
+  } catch (error) {
+    return handleError(res, error);
+  }
+}
+
 module.exports = {
   listMemberships,
   joinGame,
   approveMembership,
   rejectMembership,
   cancelMembership,
-  kickMembership
+  kickMembership,
+  setMembershipRole
 };

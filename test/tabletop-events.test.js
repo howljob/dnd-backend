@@ -300,6 +300,18 @@ test('лог событий стола: рассылка, приватность
     const longChat = await playerWs.waitFor((m) => m.type === 'event' && m.item?.type === 'chat' && m.item.actorUserId === master.user.id);
     assert.equal(longChat.item.payload.text.length, 1000);
 
+    // 3в. Линейка «на лету»: игрок тянет линейку — мастер видит её с именем игрока,
+    // сам игрок свой кадр обратно не получает; пустые точки — линейку убрали.
+    playerWs.ws.send(JSON.stringify({ type: 'measure', points: [{ x: 10.4, y: 20 }, { x: 'abc', y: 1 }, { x: 110, y: 220.6 }] }));
+    const ruler = await masterWs.waitFor((m) => m.type === 'measure' && m.points.length === 2);
+    assert.deepEqual(ruler.points, [{ x: 10, y: 20 }, { x: 110, y: 221 }]);
+    assert.equal(ruler.userId, player.user.id);
+    assert.ok(ruler.name, 'у линейки нет имени участника');
+    playerWs.ws.send(JSON.stringify({ type: 'measure', points: [] }));
+    const rulerEnd = await masterWs.waitFor((m) => m.type === 'measure' && m.points.length === 0);
+    assert.equal(rulerEnd.userId, player.user.id);
+    assert.ok(!playerWs.messages.some((m) => m.type === 'measure'), 'линейка не должна возвращаться тому, кто её тянет');
+
     // 4. Мусорная формула отклоняется.
     playerWs.ws.send(JSON.stringify({ type: 'rollDice', formula: 'DROP TABLE users' }));
     const badFormula = await playerWs.waitFor(
@@ -372,5 +384,185 @@ test('лог событий стола: рассылка, приватность
   } finally {
     masterWs.close();
     playerWs.close();
+  }
+});
+
+
+// Лента: подпись именем персонажа, кнопка «Урон» под попаданием, описание заклинания,
+// удаление и скрытие записей.
+test('лента: от чьего имени, урон следом, удаление и скрытие записей', async () => {
+  const master = await registerAndLogin('fmaster');
+  const player = await registerAndLogin('fplayer');
+  const other = await registerAndLogin('fother');
+
+  const types = await api('GET', '/api/game-types');
+  const created = await api('POST', '/api/games', {
+    title: `Feed ${Date.now()}`,
+    description: 'Тест ленты',
+    gameTypeId: types.json.items[0].id,
+    startsAt: new Date(Date.now() + 24 * 3600e3).toISOString(),
+    maxPlayers: 4,
+    language: 'ru',
+    playerLevel: 'beginner',
+    isPaid: false,
+    priceAmount: null,
+    format: 'online',
+    location: null,
+    creatorRole: 'gm',
+    kind: 'one_shot'
+  }, master.token);
+  assert.equal(created.status, 201, JSON.stringify(created.json));
+  const gameId = created.json.game.id;
+  for (const p of [player, other]) {
+    const join = await api('POST', `/api/games/${gameId}/join`, { requestedRole: 'player' }, p.token);
+    assert.ok([200, 201].includes(join.status), JSON.stringify(join.json));
+  }
+  const memberships = await api('GET', `/api/games/${gameId}/memberships`, undefined, master.token);
+  for (const m of memberships.json.items.filter((x) => x.status === 'pending')) {
+    const approve = await api('PATCH', `/api/game-memberships/${m.id}/approve`, {}, master.token);
+    assert.equal(approve.status, 200, JSON.stringify(approve.json));
+  }
+
+  // У каждого игрока — свой персонаж за столом.
+  const bring = async (who, name) => {
+    const ch = await api('POST', '/api/profile/characters', {
+      name, level: 3, className: 'Воин', gameSystem: 'dnd5e', status: 'active', sheet: { abilities: { str: 16 } }
+    }, who.token);
+    assert.ok([200, 201].includes(ch.status), JSON.stringify(ch.json));
+    const id = ch.json.item?.id || ch.json.character?.id;
+    const link = await api('POST', `/api/tabletop/games/${gameId}/characters`, { characterId: id }, who.token);
+    assert.ok([200, 201].includes(link.status), JSON.stringify(link.json));
+    return id;
+  };
+  const gimli = await bring(player, 'Гимли');
+  const legolas = await bring(other, 'Леголас');
+
+  const masterWs = await openTableSocket(master.token, gameId);
+  const playerWs = await openTableSocket(player.token, gameId);
+  const otherWs = await openTableSocket(other.token, gameId);
+  const send = (conn, frame) => conn.ws.send(JSON.stringify(frame));
+  /** Отправить кадр и дождаться ошибки с нужным кодом (только среди новых сообщений). */
+  const expectError = async (conn, frame, code) => {
+    const from = conn.messages.length;
+    send(conn, frame);
+    const msg = await conn.waitFor((m) => m.type === 'error' && conn.messages.indexOf(m) >= from);
+    assert.equal(msg.code, code, JSON.stringify(msg));
+  };
+  const byLabel = (label) => (m) => m.type === 'event' && m.item?.payload?.label === label;
+  const bySource = (source) => (m) => m.type === 'event' && m.item?.payload?.source === source;
+  const byText = (text) => (m) => m.type === 'event' && m.item?.payload?.text === text;
+
+  try {
+    // 1. Свой персонаж: бросок подписан его именем (имя берёт сервер, а не клиент).
+    send(playerWs, { type: 'rollDice', formula: '1d20', label: 'от Гимли', characterId: gimli });
+    const asGimli = await masterWs.waitFor(byLabel('от Гимли'));
+    assert.deepEqual(asGimli.item.payload.speaker, { characterId: gimli, name: 'Гимли' });
+    assert.equal(asGimli.item.actorUserId, player.user.id);
+    // Чужой персонаж игроку не даётся — запись идёт от имени аккаунта.
+    send(playerWs, { type: 'rollDice', formula: '1d20', label: 'чужим', characterId: legolas });
+    const asForeign = await masterWs.waitFor(byLabel('чужим'));
+    assert.equal(asForeign.item.payload.speaker, undefined);
+    // Без персонажа — тоже от аккаунта.
+    send(playerWs, { type: 'rollDice', formula: '1d20', label: 'аккаунтом' });
+    assert.equal((await masterWs.waitFor(byLabel('аккаунтом'))).item.payload.speaker, undefined);
+    // Мастер может говорить за любого персонажа стола; сообщение чата тоже подписывается.
+    send(masterWs, { type: 'chat', text: 'голос Леголаса', characterId: legolas });
+    const gmChat = await playerWs.waitFor(byText('голос Леголаса'));
+    assert.deepEqual(gmChat.item.payload.speaker, { characterId: legolas, name: 'Леголас' });
+    // Секретный бросок: подпись остаётся и у автора, и у мастера.
+    send(playerWs, { type: 'rollDice', formula: '1d20', label: 'секрет', visibility: 'secret', characterId: gimli });
+    const secretMine = await playerWs.waitFor(byLabel('секрет'));
+    assert.equal(secretMine.item.payload.hidden, true);
+    assert.equal(secretMine.item.payload.speaker.name, 'Гимли');
+
+    // 2. Попадание с «уроном следом»: формулы проверяет сервер, мусор отбрасывается.
+    send(playerWs, {
+      type: 'action', actionType: 'attack', source: 'Топор', characterId: gimli, character: 'Подмена',
+      rolls: [{ kind: 'hit', formula: '1d20+5' }],
+      followUp: { kind: 'damage', formula: ' 1D8 + 3 ', formulaTwoHanded: '1d10+3', detail: 'урон: рубящий', junk: 'x' }
+    });
+    const hit = await masterWs.waitFor(bySource('Топор'));
+    assert.deepEqual(hit.item.payload.followUp, { kind: 'damage', formula: '1d8+3', formulaTwoHanded: '1d10+3', detail: 'урон: рубящий' });
+    assert.equal(hit.item.payload.character, 'Гимли', 'имя персонажа в строке — проверенное сервером');
+    assert.equal(hit.item.payload.speaker.characterId, gimli);
+    send(playerWs, {
+      type: 'action', actionType: 'attack', source: 'Кривой топор',
+      rolls: [{ kind: 'hit', formula: '1d20' }], followUp: { kind: 'damage', formula: 'rm -rf' }
+    });
+    assert.equal((await masterWs.waitFor(bySource('Кривой топор'))).item.payload.followUp, undefined);
+    // «Урон следом» бывает только у попадания.
+    send(playerWs, {
+      type: 'action', actionType: 'attack', source: 'Просто урон',
+      rolls: [{ kind: 'damage', formula: '1d8' }], followUp: { kind: 'damage', formula: '1d8' }
+    });
+    assert.equal((await masterWs.waitFor(bySource('Просто урон'))).item.payload.followUp, undefined);
+    // Лечение следом и статья заклинания в справочнике.
+    send(playerWs, {
+      type: 'action', actionType: 'spell', source: 'Лечащее касание', spellLevel: 1, spellSlug: 'лечение-ран-12',
+      rolls: [{ kind: 'hit', formula: '1d20+4' }], followUp: { kind: 'healing', formula: '1d8+2' }
+    });
+    const heal = await masterWs.waitFor(bySource('Лечащее касание'));
+    assert.equal(heal.item.payload.spellSlug, 'лечение-ран-12');
+    assert.deepEqual(heal.item.payload.followUp, { kind: 'healing', formula: '1d8+2' });
+    send(playerWs, { type: 'action', actionType: 'spell', source: 'Странное', spellSlug: '../etc/passwd', rolls: [] });
+    assert.equal((await masterWs.waitFor(bySource('Странное'))).item.payload.spellSlug, undefined);
+    send(playerWs, { type: 'action', actionType: 'attack', source: 'Не заклинание', spellSlug: 'fireball', rolls: [] });
+    assert.equal((await masterWs.waitFor(bySource('Не заклинание'))).item.payload.spellSlug, undefined);
+
+    // 3. Удаление. Игрок убирает только своё сообщение чата; мастер — что угодно.
+    send(playerWs, { type: 'chat', text: 'ой, не туда' });
+    const oops = await otherWs.waitFor(byText('ой, не туда'));
+    await expectError(otherWs, { type: 'deleteEvent', eventId: oops.item.id }, 403);
+    await expectError(playerWs, { type: 'deleteEvent', eventId: asGimli.item.id }, 403);
+    await expectError(playerWs, { type: 'deleteEvent', eventId: 'abc' }, 400);
+    send(playerWs, { type: 'deleteEvent', eventId: oops.item.id });
+    for (const conn of [masterWs, playerWs, otherWs]) {
+      const gone = await conn.waitFor((m) => m.type === 'eventDeleted' && m.id === oops.item.id);
+      assert.ok(gone);
+    }
+    await expectError(playerWs, { type: 'deleteEvent', eventId: oops.item.id }, 404);
+    send(masterWs, { type: 'deleteEvent', eventId: asGimli.item.id });
+    await otherWs.waitFor((m) => m.type === 'eventDeleted' && m.id === asGimli.item.id);
+    const afterDelete = await api('GET', `/api/tabletop/games/${gameId}/events`, undefined, master.token);
+    const ids = afterDelete.json.items.map((e) => e.id);
+    assert.ok(!ids.includes(oops.item.id) && !ids.includes(asGimli.item.id), 'удалённые записи остались в истории');
+    assert.ok(ids.includes(hit.item.id));
+    // Запись в базе не стёрта, а помечена: кто и когда удалил.
+    const mark = await pool.query('SELECT deleted_at, deleted_by FROM table_events WHERE id = $1', [oops.item.id]);
+    assert.ok(mark.rows[0].deleted_at);
+    assert.equal(mark.rows[0].deleted_by, player.user.id);
+
+    // 4. Скрытие: мастер прячет запись от игроков — её видят только он и автор; потом возвращает.
+    send(playerWs, { type: 'chat', text: 'спойлер' });
+    const spoiler = await otherWs.waitFor(byText('спойлер'));
+    await expectError(playerWs, { type: 'hideEvent', eventId: spoiler.item.id }, 403);
+    send(masterWs, { type: 'hideEvent', eventId: spoiler.item.id });
+    await otherWs.waitFor((m) => m.type === 'eventDeleted' && m.id === spoiler.item.id);
+    for (const conn of [masterWs, playerWs]) {
+      const upd = await conn.waitFor((m) => m.type === 'eventUpdated' && m.item.id === spoiler.item.id && m.item.isPrivate === true);
+      assert.equal(upd.item.payload.visibility, 'gm');
+      assert.equal(upd.item.payload.hiddenByGm, true);
+      assert.equal(upd.item.payload.text, 'спойлер');
+    }
+    const hiddenForOther = await api('GET', `/api/tabletop/games/${gameId}/events`, undefined, other.token);
+    assert.ok(!hiddenForOther.json.items.some((e) => e.id === spoiler.item.id), 'скрытая запись видна постороннему игроку');
+    const hiddenForAuthor = await api('GET', `/api/tabletop/games/${gameId}/events`, undefined, player.token);
+    assert.ok(hiddenForAuthor.json.items.some((e) => e.id === spoiler.item.id), 'автор должен видеть свою скрытую запись');
+    send(masterWs, { type: 'hideEvent', eventId: spoiler.item.id, hidden: false });
+    const back = await otherWs.waitFor((m) => m.type === 'eventUpdated' && m.item.id === spoiler.item.id);
+    assert.equal(back.item.isPrivate, false);
+    assert.equal(back.item.payload.hiddenByGm, undefined);
+    assert.equal(back.item.payload.visibility, undefined);
+    // Изначально приватный бросок мастера «возвратом» не раскрывается.
+    send(masterWs, { type: 'rollDice', formula: '1d20', label: 'тайна мастера', visibility: 'gm' });
+    const gmSecret = await masterWs.waitFor(byLabel('тайна мастера'));
+    send(masterWs, { type: 'hideEvent', eventId: gmSecret.item.id, hidden: false });
+    await masterWs.waitFor((m) => m.type === 'eventUpdated' && m.item.id === gmSecret.item.id && m.item.isPrivate === true);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.ok(!otherWs.messages.some((m) => (m.type === 'eventUpdated' || m.type === 'event') && m.item?.id === gmSecret.item.id), 'приватный бросок мастера утёк игроку');
+  } finally {
+    masterWs.close();
+    playerWs.close();
+    otherWs.close();
   }
 });

@@ -3,7 +3,7 @@
  *
  * Если SMTP настроен в .env (SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASS, MAIL_FROM) —
  * письма уходят через nodemailer. Если нет — dev-режим: письмо сохраняется файлом
- * в var/outbox/<timestamp>-<тип>.html и пишется строка в лог. Значения-заглушки из
+ * в var/outbox/<timestamp>-<случайная добавка>-<тип>.html и пишется строка в лог. Значения-заглушки из
  * .env.example (smtp.example.com и т.п.) считаются «SMTP не настроен».
  *
  * Как включить настоящую отправку — docs/email-setup.md.
@@ -64,7 +64,10 @@ function sanitizeTypeForFilename(type) {
 async function writeToOutbox({ to, subject, html, text, type }) {
   await fs.promises.mkdir(OUTBOX_DIR, { recursive: true });
 
-  const fileName = `${Date.now()}-${sanitizeTypeForFilename(type)}.html`;
+  // Случайная добавка: два письма в одну миллисекунду (или из двух процессов бэкенда)
+  // раньше получали одно имя файла, и второе затирало первое.
+  const unique = require('crypto').randomBytes(4).toString('hex');
+  const fileName = `${Date.now()}-${unique}-${sanitizeTypeForFilename(type)}.html`;
   const filePath = path.join(OUTBOX_DIR, fileName);
 
   const meta = [
