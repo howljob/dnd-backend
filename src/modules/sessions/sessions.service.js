@@ -1,5 +1,6 @@
 const pool = require('../../db/pool');
 const { createNotification } = require('../community/community-notifications.service');
+const { getGameMasterUserId, isGameMaster } = require('../games/game-master');
 
 const ALLOWED_STATUSES = ['scheduled', 'live', 'finished', 'cancelled'];
 const ALLOWED_ATTENDANCE_STATUSES = ['present', 'absent'];
@@ -118,13 +119,15 @@ async function getSessionRowById(sessionId) {
 
 // Проверка владения: изменять сессии может только создатель игры (или админ) —
 // тот же паттерн, что в games.service/profile.service.
-function assertGameOwnership(auth, creatorId) {
+// Сессиями управляет мастер стола (не создатель игры): назначает, переносит, начинает,
+// завершает, отменяет, отмечает присутствие. Кто мастер — см. games/game-master.js.
+async function assertGameMaster(auth, gameId, creatorId) {
   if (!auth || !isUuid(auth.userId)) {
     throw createHttpError(401, 'Unauthorized');
   }
 
-  if (auth.role !== 'admin' && auth.userId !== creatorId) {
-    throw createHttpError(403, 'Forbidden');
+  if (!(await isGameMaster(auth, gameId, creatorId))) {
+    throw createHttpError(403, 'Only the game master can manage sessions');
   }
 }
 
@@ -143,7 +146,7 @@ async function createSession(auth, gameId, data) {
     throw createHttpError(404, 'Game not found');
   }
 
-  assertGameOwnership(auth, game.creator_id);
+  await assertGameMaster(auth, game.id, game.creator_id);
 
   const payload = data && typeof data === 'object' ? data : {};
   const startsAt = parseStartsAt(payload.startsAt, { forbidPast: true });
@@ -175,7 +178,7 @@ async function updateSession(auth, sessionId, data) {
     throw createHttpError(404, 'Session not found');
   }
 
-  assertGameOwnership(auth, row.game_creator_id);
+  await assertGameMaster(auth, row.game_id, row.game_creator_id);
 
   const payload = data && typeof data === 'object' ? data : {};
   const updates = {};
@@ -248,7 +251,7 @@ async function transitionSession(auth, sessionId, action) {
     throw createHttpError(404, 'Session not found');
   }
 
-  assertGameOwnership(auth, row.game_creator_id);
+  await assertGameMaster(auth, row.game_id, row.game_creator_id);
 
   let nextStatus;
 
@@ -330,7 +333,8 @@ async function getSessionAttendance(auth, sessionId) {
   }
 
   const memberIds = await getApprovedGameMemberIds(row.game_id, row.game_creator_id);
-  const isMaster = auth.role === 'admin' || auth.userId === row.game_creator_id;
+  const masterId = await getGameMasterUserId(row.game_id, row.game_creator_id);
+  const isMaster = auth.role === 'admin' || auth.userId === masterId;
 
   if (!isMaster && !memberIds.has(auth.userId)) {
     throw createHttpError(403, 'Forbidden');
@@ -348,9 +352,9 @@ async function getSessionAttendance(auth, sessionId) {
       AND a.user_id = m.user_id
     WHERE m.game_id = $1
       AND m.status = 'approved'
-      AND m.user_id <> $3
+      AND ($3::uuid IS NULL OR m.user_id <> $3::uuid)
     ORDER BY u.display_name ASC`,
-    [row.game_id, sessionId, row.game_creator_id]
+    [row.game_id, sessionId, masterId]
   );
 
   return {
@@ -380,7 +384,8 @@ async function setSessionAttendance(auth, sessionId, data) {
     throw createHttpError(404, 'Session not found');
   }
 
-  assertGameOwnership(auth, row.game_creator_id);
+  await assertGameMaster(auth, row.game_id, row.game_creator_id);
+  const masterId = await getGameMasterUserId(row.game_id, row.game_creator_id);
 
   if (row.status !== 'finished') {
     throw createHttpError(400, 'Attendance can be marked only for finished sessions');
@@ -399,7 +404,7 @@ async function setSessionAttendance(auth, sessionId, data) {
     const userId = typeof item?.userId === 'string' ? item.userId.trim() : '';
     const status = typeof item?.status === 'string' ? item.status.trim().toLowerCase() : '';
 
-    if (!isUuid(userId) || !memberIds.has(userId) || userId === row.game_creator_id) {
+    if (!isUuid(userId) || !memberIds.has(userId) || userId === masterId) {
       throw createHttpError(400, 'Attendance can be marked only for approved game members');
     }
 

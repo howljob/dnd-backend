@@ -101,28 +101,34 @@ function mergeScenePatch(current, patch) {
   let next = { ...current };
 
   if (Array.isArray(patch.tokens)) {
-    const curIds = new Set(curTok.map((t) => t.id));
-    const isAdd = patch.tokens.some((t) => t && t.id && !curIds.has(t.id));
-    // Полная замена списка — только когда клиент явно просит (tokensMode: 'replace':
-    // добавление/удаление токена) или присылает новый токен. Частичный список
-    // (сдвиг одного токена) сливается по id, остальные токены не трогаются —
-    // раньше они пропадали, и казалось, что токены «объединяются в один».
-    const replaceAll = patch.tokensMode === 'replace' || isAdd;
-    if (replaceAll) {
+    // Полная замена списка — только когда клиент явно просит (tokensMode: 'replace': удаление токена).
+    // Во всех остальных случаях список сливается по id: знакомые токены получают новые поля,
+    // незнакомые добавляются в конец, а те, кого в присланном списке нет, остаются на месте.
+    // Раньше список с новым токеном принимался целиком — и если у приславшего он успел устареть,
+    // чужие токены пропадали или откатывались назад.
+    if (patch.tokensMode === 'replace') {
       next.tokens = patch.tokens.filter((t) => t && t.id);
     } else {
       const byId = new Map(curTok.map((t) => [t.id, { ...t }]));
       for (const p of patch.tokens) {
-        if (p && p.id && byId.has(p.id)) {
-          Object.assign(byId.get(p.id), p);
-        }
+        if (!p || !p.id) continue;
+        if (byId.has(p.id)) Object.assign(byId.get(p.id), p);
+        else byId.set(p.id, { ...p });
       }
       next.tokens = Array.from(byId.values());
     }
-    const { tokens: _t, tokensMode: _m, ...rest } = patch;
+    const { tokens: _t, tokensMode: _m, tokensRemove: _r, ...rest } = patch;
     next = deepMerge(next, rest);
   } else {
-    next = deepMerge(current, patch);
+    const { tokensRemove: _r, ...rest } = patch;
+    next = deepMerge(current, rest);
+  }
+
+  // Удаление токенов по id (tokensRemove): клиенту не нужно присылать весь список —
+  // и в черновик не попадают чужие «живые» значения остальных токенов.
+  if (Array.isArray(patch.tokensRemove) && patch.tokensRemove.length) {
+    const gone = new Set(patch.tokensRemove.map((id) => String(id)));
+    next.tokens = (Array.isArray(next.tokens) ? next.tokens : []).filter((t) => t && !gone.has(String(t.id)));
   }
 
   return normalizeSceneState(next);
@@ -134,6 +140,23 @@ function normalizeSceneState(raw) {
 
 const TOKEN_MAX_CONDITIONS = 12;
 const TOKEN_HP_FIELDS = ['hpCurrent', 'hpMax', 'tempHp'];
+// Отметка на токене: dead — мёртв, dying — умирает, none — отметку не показывать;
+// поля нет (null) — отметка ставится сама по хитам (см. tokenLifeMark).
+const TOKEN_LIFE_STATES = new Set(['dead', 'dying', 'none']);
+
+/**
+ * Какую отметку показывать на токене: «мёртв», «умирает» или ничего. Выставленное вручную
+ * главнее; иначе при нуле хитов персонаж игрока «умирает» (у него спасброски от смерти),
+ * а существо без владельца — «мёртв». Нужна на сервере, потому что чужие хиты игрокам не уходят.
+ */
+function tokenLifeMark(token) {
+  if (!token || typeof token !== 'object') return null;
+  if (token.lifeState === 'dead' || token.lifeState === 'dying') return token.lifeState;
+  if (token.lifeState === 'none') return null;
+  if (token.hpCurrent === null || token.hpCurrent === undefined) return null;
+  if (Number(token.hpCurrent) > 0 || !(Number(token.hpMax) > 0)) return null;
+  return token.ownerUserId || token.characterId ? 'dying' : 'dead';
+}
 
 function clampNumberOrNull(value, min, max) {
   if (value === null || value === undefined || value === '') return null;
@@ -286,6 +309,8 @@ function sanitizeToken(token) {
   }
   if ('conditions' in out) out.conditions = sanitizeTokenConditions(out.conditions);
   if ('gmNote' in out) out.gmNote = shortText(out.gmNote, 2000);
+  // Заметка мастера есть, но значок 📝 на токене спрятан.
+  if ('hideNoteIcon' in out) out.hideNoteIcon = out.hideNoteIcon === true || out.hideNoteIcon === 'true';
   if ('label' in out) out.label = shortText(out.label, 80);
   // Картинка токена — файл из библиотеки игры (/uploads/vtt/…) или портрет персонажа.
   if ('imageUrl' in out) {
@@ -304,6 +329,24 @@ function sanitizeToken(token) {
   if ('rotation' in out) {
     const deg = Number(out.rotation);
     out.rotation = Number.isFinite(deg) ? ((Math.round(deg) % 360) + 360) % 360 : 0;
+  }
+  // Слой: токен с большим числом рисуется поверх остальных («Наверх» / «Вниз» в карточке).
+  if ('z' in out) {
+    const z = Number(out.z);
+    out.z = Number.isFinite(z) ? Math.max(-1000, Math.min(1000, Math.round(z))) : 0;
+  }
+  // Отметка «мёртв / умирает», выставленная вручную; иначе null — ставится сама по хитам.
+  if ('lifeState' in out) out.lifeState = TOKEN_LIFE_STATES.has(out.lifeState) ? out.lifeState : null;
+  // Кадрирование картинки токена: приближение (1–5) и сдвиг в процентах размера токена.
+  if ('imgScale' in out) {
+    const s = Number(out.imgScale);
+    out.imgScale = Number.isFinite(s) ? Math.max(1, Math.min(5, Math.round(s * 100) / 100)) : 1;
+  }
+  for (const key of ['imgX', 'imgY']) {
+    if (key in out) {
+      const v = Number(out[key]);
+      out[key] = Number.isFinite(v) ? Math.max(-200, Math.min(200, Math.round(v))) : 0;
+    }
   }
   // Подпись с именем под токеном: по умолчанию скрыта, мастер включает галочкой.
   if ('showName' in out) out.showName = out.showName === true || out.showName === 'true';
@@ -355,12 +398,16 @@ function filterPublishedStateForPlayer(state, viewerUserId = null) {
   const normalized = normalizeSceneState(state);
   const out = JSON.parse(JSON.stringify(normalized));
   delete out.gmNotes;
+  delete out.publishBase;
   if (Array.isArray(out.tokens)) {
     out.tokens = out.tokens
       .filter((t) => !t.hidden && t.visibility !== 'gm')
       .map((t) => {
         const copy = { ...t };
         delete copy.gmNote;
+        delete copy.hideNoteIcon;
+        // Отметку «мёртв / умирает» видят все — считаем её здесь, пока хиты ещё не отрезаны.
+        copy.lifeMark = tokenLifeMark(t);
         const isOwner = viewerUserId && copy.ownerUserId && String(copy.ownerUserId) === String(viewerUserId);
         if (!isOwner) {
           for (const key of TOKEN_HP_FIELDS) delete copy[key];
@@ -372,6 +419,149 @@ function filterPublishedStateForPlayer(state, viewerUserId = null) {
     out.templates = out.templates.filter((t) => !t.hidden && t.visibility !== 'gm');
   }
   return out;
+}
+
+/* --- Публикация: черновик мастера сливается с «живой» сценой, а не затирает её --- */
+
+// Что меняется прямо во время игры и всегда берётся из живой сцены.
+const PUBLISH_LIVE_KEYS = ['drawings', 'measure', 'initiative', 'music'];
+// Поля токена, которые игроки меняют сами во время игры.
+const TOKEN_LIVE_FIELDS = ['x', 'y', 'size', 'rotation', 'hpCurrent', 'hpMax', 'tempHp', 'conditions', 'z', 'lifeState'];
+
+/** Сравнение значений сцены по содержимому (порядок ключей не важен, undefined = «нет поля»). */
+function deepEqual(a, b) {
+  if (a === b) return true;
+  if (a === undefined || b === undefined || a === null || b === null) return false;
+  if (typeof a !== 'object' || typeof b !== 'object') return false;
+  const aArr = Array.isArray(a);
+  if (aArr !== Array.isArray(b)) return false;
+  if (aArr) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  for (const key of keys) {
+    if (a[key] === undefined && b[key] === undefined) continue;
+    if (!deepEqual(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+/** Черновик без служебного снимка прошлой публикации (клиенту он не нужен). */
+function withoutPublishBase(state) {
+  if (!state || typeof state !== 'object' || !('publishBase' in state)) return state;
+  const { publishBase: _base, ...rest } = state;
+  return rest;
+}
+
+/**
+ * Токены при публикации. base — токены на момент прошлой публикации (или null, если
+ * сцена публикуется впервые после появления слияния).
+ * - есть и в черновике, и в игре: берём живой токен и накладываем только то, что мастер
+ *   поменял в черновике после прошлой публикации;
+ * - только в черновике: новый — добавляем; был опубликован раньше — значит, его убрали
+ *   в игре, не возвращаем;
+ * - только в игре: появился во время игры — оставляем; был в прошлой публикации — значит,
+ *   мастер удалил его в черновике, убираем.
+ */
+function mergeTokensForPublish(draftTokens, publishedTokens, baseTokens) {
+  const ok = (t) => t && typeof t === 'object' && t.id;
+  const draftList = (Array.isArray(draftTokens) ? draftTokens : []).filter(ok);
+  const pubList = (Array.isArray(publishedTokens) ? publishedTokens : []).filter(ok);
+  const baseById = new Map((Array.isArray(baseTokens) ? baseTokens : []).filter(ok).map((t) => [t.id, t]));
+  const pubById = new Map(pubList.map((t) => [t.id, t]));
+  const draftIds = new Set();
+  const out = [];
+  for (const d of draftList) {
+    if (draftIds.has(d.id)) continue;
+    draftIds.add(d.id);
+    const p = pubById.get(d.id);
+    const b = baseById.get(d.id);
+    if (!p) {
+      if (!b) out.push({ ...d });
+      continue;
+    }
+    if (!b) {
+      // Снимка нет (старая сцена): токен игрока живёт в игре — его положение, хиты и
+      // состояния берём оттуда; остальное (и токены без владельца) — из черновика.
+      const t = { ...d };
+      if (p.ownerUserId) {
+        for (const field of TOKEN_LIVE_FIELDS) {
+          if (field in p) t[field] = p[field];
+        }
+      }
+      out.push(t);
+      continue;
+    }
+    const t = { ...p };
+    const keys = new Set([...Object.keys(d), ...Object.keys(b)]);
+    for (const key of keys) {
+      if (deepEqual(d[key], b[key])) continue;
+      if (key in d) t[key] = d[key];
+      else delete t[key];
+    }
+    out.push(t);
+  }
+  for (const p of pubList) {
+    if (draftIds.has(p.id) || baseById.has(p.id)) continue;
+    out.push({ ...p });
+  }
+  return out;
+}
+
+/**
+ * Публикация сцены: что мастер подготовил в черновике — уходит игрокам, а то, что успело
+ * измениться в самой игре (ходы игроков, хиты, рисунки, инициатива, музыка), сохраняется.
+ * Возвращает новое опубликованное состояние и новый черновик (со снимком publishBase —
+ * по нему в следующий раз видно, что именно мастер поменял в черновике).
+ */
+function mergeForPublish(draftRaw, publishedRaw) {
+  const draft = normalizeSceneState(draftRaw);
+  const live = withoutPublishBase(normalizeSceneState(publishedRaw));
+  const base = draft.publishBase && typeof draft.publishBase === 'object' && !Array.isArray(draft.publishBase)
+    ? draft.publishBase
+    : null;
+  const published = { ...live };
+  const snapshot = {};
+  for (const key of Object.keys(draft)) {
+    if (key === 'publishBase' || key === 'tokens' || PUBLISH_LIVE_KEYS.includes(key)) continue;
+    const changedInDraft = !base || !(key in base) || !deepEqual(draft[key], base[key]);
+    published[key] = changedInDraft || !(key in live) ? draft[key] : live[key];
+    snapshot[key] = published[key];
+  }
+  published.tokens = mergeTokensForPublish(draft.tokens, live.tokens, base ? base.tokens : null);
+  snapshot.tokens = published.tokens;
+  const nextDraft = { ...draft, ...snapshot, publishBase: JSON.parse(JSON.stringify(snapshot)) };
+  return { published, draft: nextDraft };
+}
+
+/**
+ * Открыть транзакцию и заблокировать строку сцены: две правки одной сцены, пришедшие
+ * одновременно, выполняются по очереди, и вторая не затирает первую.
+ */
+async function withLockedScene(gameId, sceneId, fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const res = await client.query(
+      `SELECT ${SCENE_ROW_COLUMNS} FROM tabletop_scenes WHERE game_id = $1 AND id = $2 FOR UPDATE`,
+      [gameId, sceneId]
+    );
+    if (!res.rows[0]) {
+      throw createHttpError(404, 'Scene not found');
+    }
+    const out = await fn(client, res.rows[0]);
+    await client.query('COMMIT');
+    return out;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
 }
 
 async function getMyMembership(auth, gameId) {
@@ -403,9 +593,19 @@ async function assertGameExists(gameId) {
   }
 }
 
+/**
+ * Черновик, каким его видит мастер: его заготовки поверх живой игры — то есть ровно то,
+ * что получат игроки, если нажать «Опубликовать» сейчас. Так мастер и в режиме черновика
+ * сразу видит ходы игроков (положение, хиты, состояния их токенов), а не картину на
+ * момент прошлой публикации. Считается тем же слиянием, что и сама публикация.
+ */
+function previewDraftForGm(draftRaw, publishedRaw) {
+  return withoutPublishBase(mergeForPublish(draftRaw, publishedRaw).published);
+}
+
 function mapSceneRow(row, { forPlayer, isGm, viewerUserId = null }) {
-  const draft = normalizeSceneState(row.draft_state);
-  const published = normalizeSceneState(row.published_state);
+  const draft = isGm ? previewDraftForGm(row.draft_state, row.published_state) : null;
+  const published = withoutPublishBase(normalizeSceneState(row.published_state));
 
   return {
     id: row.id,
@@ -450,9 +650,12 @@ async function getTabletopBundle(auth, gameId) {
     [gameId]
   );
 
-  const scenes = scenesResult.rows.map((row) => mapSceneRow(row, { forPlayer: !isGm, isGm, viewerUserId: auth.userId }));
+  const allScenes = scenesResult.rows.map((row) => mapSceneRow(row, { forPlayer: !isGm, isGm, viewerUserId: auth.userId }));
 
-  const active = scenes.find((s) => s.isActive) || scenes[0] || null;
+  const active = allScenes.find((s) => s.isActive) || allScenes[0] || null;
+  // Игрок получает только ту сцену, на которой идёт игра: остальные (заготовки мастера
+  // на будущее) ему не отправляются вовсе.
+  const scenes = isGm ? allScenes : (active ? [active] : []);
 
   return {
     gameId,
@@ -706,106 +909,135 @@ async function patchSceneState(auth, gameId, sceneId, body) {
   }
 
   const target = payload.target === 'published' ? 'published' : 'draft';
-
-  const sceneRes = await pool.query(
-    `SELECT id, draft_state, published_state
-     FROM tabletop_scenes
-     WHERE game_id = $1 AND id = $2
-     LIMIT 1`,
-    [gameId, sceneId]
-  );
-  const scene = sceneRes.rows[0];
-  if (!scene) {
-    throw createHttpError(404, 'Scene not found');
+  if (!isGm && target === 'draft') {
+    throw createHttpError(403, 'Players cannot edit draft');
   }
 
-  if (!isGm) {
-    if (target === 'draft') {
-      throw createHttpError(403, 'Players cannot edit draft');
-    }
-    const cur = normalizeSceneState(scene.published_state);
-    const tokenUpdates = Array.isArray(patch.tokens) ? patch.tokens : null;
-    const measurePatch = patch.measure && typeof patch.measure === 'object' ? patch.measure : null;
-    const drawingOps = patch.drawings && typeof patch.drawings === 'object' && !Array.isArray(patch.drawings) ? patch.drawings : null;
-    const otherKeys = Object.keys(patch).filter((k) => !['tokens', 'tokensMode', 'measure', 'drawings'].includes(k));
-    if ((!tokenUpdates && !measurePatch && !drawingOps) || otherKeys.length > 0) {
-      throw createHttpError(403, 'Players may only update their own tokens, the ruler and drawings');
-    }
-    // Линейка видна всем: игрок может показать своё измерение (две точки, подпись).
-    if (measurePatch) {
-      cur.measure = sanitizeMeasure(measurePatch, auth.userId);
-    }
-    // Рисунки: игрок добавляет свои и стирает только свои.
-    if (drawingOps) {
-      cur.drawings = applyDrawingOps(cur.drawings, drawingOps, { userId: auth.userId, isGm: false });
-    }
-    const byId = new Map((cur.tokens || []).map((t) => [t.id, { ...t }]));
-    for (const raw of tokenUpdates || []) {
-      if (!raw || !raw.id) continue;
-      const ex = byId.get(raw.id);
-      if (!ex || ex.ownerUserId !== auth.userId) continue;
-      // Владелец токена: положение, размер, поворот, хиты и состояния. Заметки мастера,
-      // владелец, скрытость, подпись, показ имени и закрепление — только мастер.
-      // Закреплённый токен — часть карты: игрок его не двигает и не меняет размер.
-      const t = sanitizeToken(raw);
-      if (!ex.locked) {
-        if (typeof t.x === 'number') ex.x = t.x;
-        if (typeof t.y === 'number') ex.y = t.y;
-        if (typeof t.size === 'number') ex.size = t.size;
-        if (typeof t.rotation === 'number') ex.rotation = t.rotation;
+  // Чтение и запись сцены — в одной транзакции с блокировкой строки: одновременные
+  // правки (два игрока рисуют, мастер двигает токен) не затирают друг друга.
+  return withLockedScene(gameId, sceneId, async (client, scene) => {
+    if (!isGm) {
+      const cur = withoutPublishBase(normalizeSceneState(scene.published_state));
+      const tokenUpdates = Array.isArray(patch.tokens) ? patch.tokens : null;
+      const measurePatch = patch.measure && typeof patch.measure === 'object' ? patch.measure : null;
+      const drawingOps = patch.drawings && typeof patch.drawings === 'object' && !Array.isArray(patch.drawings) ? patch.drawings : null;
+      const otherKeys = Object.keys(patch).filter((k) => !['tokens', 'tokensMode', 'measure', 'drawings'].includes(k));
+      if ((!tokenUpdates && !measurePatch && !drawingOps) || otherKeys.length > 0) {
+        throw createHttpError(403, 'Players may only update their own tokens, the ruler and drawings');
       }
-      for (const key of TOKEN_HP_FIELDS) {
-        if (key in t) ex[key] = t[key];
+      // Линейка видна всем: игрок может показать своё измерение (две точки, подпись).
+      if (measurePatch) {
+        cur.measure = sanitizeMeasure(measurePatch, auth.userId);
       }
-      if ('hpOnDblClick' in t) ex.hpOnDblClick = t.hpOnDblClick;
-      if ('conditions' in t) ex.conditions = t.conditions;
+      // Рисунки: игрок добавляет свои и стирает только свои.
+      if (drawingOps) {
+        cur.drawings = applyDrawingOps(cur.drawings, drawingOps, { userId: auth.userId, isGm: false });
+      }
+      const byId = new Map((cur.tokens || []).map((t) => [t.id, { ...t }]));
+      for (const raw of tokenUpdates || []) {
+        if (!raw || !raw.id) continue;
+        const ex = byId.get(raw.id);
+        if (!ex || ex.ownerUserId !== auth.userId) continue;
+        // Владелец токена: положение, размер, поворот, хиты и состояния. Заметки мастера,
+        // владелец, скрытость, подпись, показ имени и закрепление — только мастер.
+        // Закреплённый токен — часть карты: игрок его не двигает и не меняет размер.
+        const t = sanitizeToken(raw);
+        if (!ex.locked) {
+          if (typeof t.x === 'number') ex.x = t.x;
+          if (typeof t.y === 'number') ex.y = t.y;
+          if (typeof t.size === 'number') ex.size = t.size;
+          if (typeof t.rotation === 'number') ex.rotation = t.rotation;
+        }
+        for (const key of TOKEN_HP_FIELDS) {
+          if (key in t) ex[key] = t[key];
+        }
+        if ('hpOnDblClick' in t) ex.hpOnDblClick = t.hpOnDblClick;
+        if ('conditions' in t) ex.conditions = t.conditions;
+        // Слой своего токена («Наверх» / «Вниз») и отметку «мёртв / умирает» владелец ставит сам.
+        if (typeof t.z === 'number') ex.z = t.z;
+        if ('lifeState' in t) ex.lifeState = t.lifeState;
+      }
+      const merged = normalizeSceneState({ ...cur, tokens: Array.from(byId.values()) });
+      const result = await client.query(
+        `UPDATE tabletop_scenes
+         SET published_state = $3::jsonb, updated_at = now()
+         WHERE game_id = $1 AND id = $2
+         RETURNING ${SCENE_ROW_COLUMNS}`,
+        [gameId, sceneId, JSON.stringify(merged)]
+      );
+      // Игроку — только то, что ему положено видеть: без черновика, скрытых токенов и заметок мастера.
+      return mapSceneRow(result.rows[0], { forPlayer: true, isGm: false, viewerUserId: auth.userId });
     }
-    const merged = normalizeSceneState({ ...cur, tokens: Array.from(byId.values()) });
-    const result = await pool.query(
-      `UPDATE tabletop_scenes
-       SET published_state = $3::jsonb, updated_at = now()
-       WHERE game_id = $1 AND id = $2
-       RETURNING id, game_id, name, sort_order, is_active, draft_state, published_state, created_at, updated_at`,
-      [gameId, sceneId, JSON.stringify(merged)]
-    );
-    return mapSceneRow(result.rows[0], { forPlayer: false, isGm: true });
-  }
 
-  const effectiveTarget = target;
-  const current = normalizeSceneState(
-    effectiveTarget === 'published' ? scene.published_state : scene.draft_state
-  );
-  const safePatch = { ...patch };
-  if (Array.isArray(patch.tokens)) safePatch.tokens = patch.tokens.map((t) => sanitizeToken(t));
-  if (patch.measure && typeof patch.measure === 'object') safePatch.measure = sanitizeMeasure(patch.measure, auth.userId);
-  if (patch.music && typeof patch.music === 'object') safePatch.music = sanitizeMusic(patch.music, current.music);
-  // Рисунки мастера: операции add/remove/clear над текущим списком (целый список извне не принимается).
-  if ('drawings' in patch) {
-    const ops = patch.drawings && typeof patch.drawings === 'object' && !Array.isArray(patch.drawings) ? patch.drawings : {};
-    safePatch.drawings = applyDrawingOps(current.drawings, ops, { userId: auth.userId, isGm: true });
-  }
-  const mergedState = mergeScenePatch(current, safePatch);
+    const current = normalizeSceneState(target === 'published' ? scene.published_state : scene.draft_state);
+    // publishBase — служебный снимок прошлой публикации, с клиента не принимается.
+    const { publishBase: _ignored, ...safePatch } = patch;
+    if (Array.isArray(patch.tokens)) safePatch.tokens = patch.tokens.map((t) => sanitizeToken(t));
+    if (Array.isArray(patch.tokensRemove)) {
+      safePatch.tokensRemove = patch.tokensRemove.filter((id) => typeof id === 'string' && id).slice(0, 500);
+    }
+    // Мастер видит черновик поверх живой игры и может тронуть токен, которого в самом черновике
+    // нет (появился во время игры). Такой токен сначала переносится в черновик целиком — и в
+    // снимок прошлой публикации, чтобы при публикации было видно, что именно мастер в нём поменял
+    // (или что он его удалил).
+    let liveRemove = null;
+    if (target === 'draft' && patch.tokensMode !== 'replace') {
+      const live = withoutPublishBase(normalizeSceneState(scene.published_state));
+      const liveById = new Map((live.tokens || []).filter((t) => t && t.id).map((t) => [String(t.id), t]));
+      const draftIds = new Set((current.tokens || []).filter((t) => t && t.id).map((t) => String(t.id)));
+      const touched = [
+        ...(Array.isArray(safePatch.tokens) ? safePatch.tokens.map((t) => t && t.id) : []),
+        ...(safePatch.tokensRemove || [])
+      ].filter(Boolean).map((id) => String(id));
+      const seedIds = [...new Set(touched)].filter((id) => !draftIds.has(id) && liveById.has(id));
+      if (seedIds.length) {
+        const copy = (id) => JSON.parse(JSON.stringify(liveById.get(id)));
+        const hasBase = current.publishBase && typeof current.publishBase === 'object' && !Array.isArray(current.publishBase);
+        if (hasBase) {
+          const baseTokens = Array.isArray(current.publishBase.tokens) ? current.publishBase.tokens : [];
+          const baseIds = new Set(baseTokens.filter((t) => t && t.id).map((t) => String(t.id)));
+          current.tokens = [...(current.tokens || []), ...seedIds.map(copy)];
+          current.publishBase = {
+            ...current.publishBase,
+            tokens: [...baseTokens, ...seedIds.filter((id) => !baseIds.has(id)).map(copy)]
+          };
+        } else {
+          // Снимка нет (сцена ещё не публиковалась после появления слияния): правку поля переносим
+          // в черновик вместе с токеном, а удаление выполняем сразу в живой сцене — отложить его нечем.
+          const removing = new Set((safePatch.tokensRemove || []).map((id) => String(id)));
+          current.tokens = [...(current.tokens || []), ...seedIds.filter((id) => !removing.has(id)).map(copy)];
+          liveRemove = seedIds.filter((id) => removing.has(id));
+          if (liveRemove.length) {
+            const gone = new Set(liveRemove);
+            const nextLive = { ...live, tokens: (live.tokens || []).filter((t) => t && !gone.has(String(t.id))) };
+            await client.query(
+              'UPDATE tabletop_scenes SET published_state = $3::jsonb, updated_at = now() WHERE game_id = $1 AND id = $2',
+              [gameId, sceneId, JSON.stringify(nextLive)]
+            );
+          }
+        }
+      }
+    }
+    if (patch.measure && typeof patch.measure === 'object') safePatch.measure = sanitizeMeasure(patch.measure, auth.userId);
+    if (patch.music && typeof patch.music === 'object') safePatch.music = sanitizeMusic(patch.music, current.music);
+    // Рисунки мастера: операции add/remove/clear над текущим списком (целый список извне не принимается).
+    if ('drawings' in patch) {
+      const ops = patch.drawings && typeof patch.drawings === 'object' && !Array.isArray(patch.drawings) ? patch.drawings : {};
+      safePatch.drawings = applyDrawingOps(current.drawings, ops, { userId: auth.userId, isGm: true });
+    }
+    let mergedState = mergeScenePatch(current, safePatch);
+    if (target === 'published') mergedState = withoutPublishBase(mergedState);
 
-  if (effectiveTarget === 'published') {
-    const result = await pool.query(
+    const column = target === 'published' ? 'published_state' : 'draft_state';
+    const result = await client.query(
       `UPDATE tabletop_scenes
-       SET published_state = $3::jsonb, updated_at = now()
+       SET ${column} = $3::jsonb, updated_at = now()
        WHERE game_id = $1 AND id = $2
-       RETURNING id, game_id, name, sort_order, is_active, draft_state, published_state, created_at, updated_at`,
+       RETURNING ${SCENE_ROW_COLUMNS}`,
       [gameId, sceneId, JSON.stringify(mergedState)]
     );
     return mapSceneRow(result.rows[0], { forPlayer: false, isGm: true });
-  }
-
-  const result = await pool.query(
-    `UPDATE tabletop_scenes
-     SET draft_state = $3::jsonb, updated_at = now()
-     WHERE game_id = $1 AND id = $2
-     RETURNING id, game_id, name, sort_order, is_active, draft_state, published_state, created_at, updated_at`,
-    [gameId, sceneId, JSON.stringify(mergedState)]
-  );
-
-  return mapSceneRow(result.rows[0], { forPlayer: false, isGm: true });
+  });
 }
 
 async function publishScene(auth, gameId, sceneId) {
@@ -817,24 +1049,19 @@ async function publishScene(auth, gameId, sceneId) {
     throw createHttpError(400, 'Invalid scene id');
   }
 
-  const sceneRes = await pool.query(
-    `SELECT draft_state FROM tabletop_scenes WHERE game_id = $1 AND id = $2 LIMIT 1`,
-    [gameId, sceneId]
-  );
-  if (!sceneRes.rows[0]) {
-    throw createHttpError(404, 'Scene not found');
-  }
-
-  const draft = normalizeSceneState(sceneRes.rows[0].draft_state);
-  const result = await pool.query(
-    `UPDATE tabletop_scenes
-     SET published_state = $3::jsonb, updated_at = now()
-     WHERE game_id = $1 AND id = $2
-     RETURNING id, game_id, name, sort_order, is_active, draft_state, published_state, created_at, updated_at`,
-    [gameId, sceneId, JSON.stringify(draft)]
-  );
-
-  return mapSceneRow(result.rows[0], { forPlayer: false, isGm: true });
+  return withLockedScene(gameId, sceneId, async (client, scene) => {
+    // Черновик не затирает игру, а сливается с ней: ходы игроков, хиты, рисунки,
+    // инициатива и музыка остаются как есть (см. mergeForPublish).
+    const merged = mergeForPublish(scene.draft_state, scene.published_state);
+    const result = await client.query(
+      `UPDATE tabletop_scenes
+       SET draft_state = $3::jsonb, published_state = $4::jsonb, updated_at = now()
+       WHERE game_id = $1 AND id = $2
+       RETURNING ${SCENE_ROW_COLUMNS}`,
+      [gameId, sceneId, JSON.stringify(merged.draft), JSON.stringify(merged.published)]
+    );
+    return mapSceneRow(result.rows[0], { forPlayer: false, isGm: true });
+  });
 }
 
 /** Размер PNG/JPEG/GIF/WebP по заголовку файла — чтобы карта сразу вставала в свой размер. */
@@ -1020,7 +1247,12 @@ function stripFileFromState(stateRaw, url) {
   return { state, changed };
 }
 
-/** Удалить файл из библиотеки и с диска; из сцен, где он стоит картой/картинкой токена/музыкой, ссылка убирается. */
+/**
+ * Удалить файл из библиотеки и с диска; из сцен, где он стоит картой/картинкой токена/музыкой,
+ * ссылка убирается. Мастер удаляет файлы этой игры, а также свои собственные файлы,
+ * загруженные в других его играх (общая библиотека) — тогда ссылка убирается из сцен всех игр,
+ * где файл стоял. affectedGameIds — игры, которым надо разослать обновление сцены.
+ */
 async function deleteGameFile(auth, gameId, fileId) {
   const { isGm } = await getMyMembership(auth, gameId);
   if (!isGm) {
@@ -1030,25 +1262,41 @@ async function deleteGameFile(auth, gameId, fileId) {
     throw createHttpError(400, 'Invalid file id');
   }
   const found = await pool.query(
-    'SELECT id, url FROM tabletop_files WHERE id = $1 AND game_id = $2 LIMIT 1',
-    [fileId, gameId]
+    `SELECT id, url, game_id FROM tabletop_files
+     WHERE id = $1 AND (game_id = $2 OR uploaded_by = $3)
+     LIMIT 1`,
+    [fileId, gameId, auth.userId]
   );
   const row = found.rows[0];
   if (!row) {
     throw createHttpError(404, 'File not found');
   }
+  // Файл из другой игры: удалять можно, только пока пользователь и там остаётся мастером.
+  if (row.game_id !== gameId) {
+    const other = await pool.query(
+      `SELECT 1 FROM game_memberships
+       WHERE game_id = $1 AND user_id = $2 AND member_role = 'gm' AND status = 'approved'
+       LIMIT 1`,
+      [row.game_id, auth.userId]
+    );
+    if (!other.rows[0]) {
+      throw createHttpError(403, 'Only the GM of the game that owns the file can delete it');
+    }
+  }
   await pool.query('DELETE FROM tabletop_files WHERE id = $1', [fileId]);
-  // Сцены, где файл упоминается (карта, картинка токена, музыка): ссылка убирается.
+  // Сцены любых игр, где файл упоминается (карта, картинка токена, музыка): ссылка убирается.
   const scenes = await pool.query(
-    `SELECT id, draft_state, published_state
+    `SELECT id, game_id, draft_state, published_state
      FROM tabletop_scenes
-     WHERE game_id = $1 AND (draft_state::text LIKE $2 OR published_state::text LIKE $2)`,
-    [gameId, `%${row.url}%`]
+     WHERE draft_state::text LIKE $1 OR published_state::text LIKE $1`,
+    [`%${row.url}%`]
   );
+  const affectedGameIds = new Set([gameId, row.game_id]);
   for (const scene of scenes.rows) {
     const draft = stripFileFromState(scene.draft_state, row.url);
     const published = stripFileFromState(scene.published_state, row.url);
     if (!draft.changed && !published.changed) continue;
+    affectedGameIds.add(scene.game_id);
     // eslint-disable-next-line no-await-in-loop
     await pool.query(
       `UPDATE tabletop_scenes SET draft_state = $2::jsonb, published_state = $3::jsonb, updated_at = now() WHERE id = $1`,
@@ -1059,7 +1307,7 @@ async function deleteGameFile(auth, gameId, fileId) {
   if (/^[a-f0-9]{32}\.(png|jpg|webp|gif|mp3|ogg|wav)$/i.test(fileName)) {
     await fs.unlink(path.join(UPLOADS_VTT_DIR, fileName)).catch(() => {});
   }
-  return { ok: true };
+  return { ok: true, affectedGameIds: Array.from(affectedGameIds) };
 }
 
 async function listGameCharacters(auth, gameId) {
@@ -1128,7 +1376,8 @@ async function getGameCharacterSheet(auth, gameId, characterId) {
 /**
  * Мастер игры правит лист персонажа игрока, приведённого за этот стол (помочь исправить,
  * добавить, удалить). Сохраняется сам шаблон персонажа игрока — тот же, что игрок правит
- * в мастерской. Владелец тоже может сохранять этим путём. Портрет здесь не меняется.
+ * в мастерской. Владелец тоже может сохранять этим путём. Портрет меняется отдельно
+ * (uploadGameCharacterPortrait / deleteGameCharacterPortrait).
  */
 async function updateGameCharacterSheet(auth, gameId, characterId, data) {
   const { isGm } = await getMyMembership(auth, gameId);
@@ -1158,6 +1407,47 @@ async function updateGameCharacterSheet(auth, gameId, characterId, data) {
     ownerName: row.owner_name,
     isOwner: row.link_user_id === auth.userId
   };
+}
+
+/** Строка персонажа, приведённого за этот стол; доступ — владелец или мастер игры. */
+async function getEditableGameCharacterRow(auth, gameId, characterId) {
+  const { isGm } = await getMyMembership(auth, gameId);
+  if (!isUuid(characterId)) {
+    throw createHttpError(400, 'Invalid character id');
+  }
+  const result = await pool.query(
+    `SELECT uc.*, gc.user_id AS link_user_id, u.display_name AS owner_name
+     FROM game_characters gc
+     INNER JOIN user_characters uc ON uc.id = gc.character_id
+     INNER JOIN users u ON u.id = gc.user_id
+     WHERE gc.game_id = $1 AND gc.character_id = $2
+     LIMIT 1`,
+    [gameId, characterId]
+  );
+  const row = result.rows[0];
+  if (!row) {
+    throw createHttpError(404, 'Character is not at this table');
+  }
+  if (!isGm && row.user_id !== auth.userId) {
+    throw createHttpError(403, 'Only the owner or the GM can edit this sheet');
+  }
+  return row;
+}
+
+/**
+ * Портрет персонажа за столом: мастер игры (или сам владелец) ставит картинку в лист
+ * персонажа, приведённого за этот стол. Сохраняется в сам шаблон персонажа игрока.
+ */
+async function uploadGameCharacterPortrait(auth, gameId, characterId, file) {
+  const row = await getEditableGameCharacterRow(auth, gameId, characterId);
+  const saved = await profileService.setCharacterPortraitRow(row, file);
+  return { ...saved, userId: row.link_user_id, ownerName: row.owner_name, isOwner: row.link_user_id === auth.userId };
+}
+
+async function deleteGameCharacterPortrait(auth, gameId, characterId) {
+  const row = await getEditableGameCharacterRow(auth, gameId, characterId);
+  const saved = await profileService.clearCharacterPortraitRow(row);
+  return { ...saved, userId: row.link_user_id, ownerName: row.owner_name, isOwner: row.link_user_id === auth.userId };
 }
 
 async function addGameCharacter(auth, gameId, data) {
@@ -1301,6 +1591,54 @@ function normalizeShortText(value, maxLength) {
 }
 
 /**
+ * «От чьего имени»: участник может подписать бросок, действие или сообщение именем персонажа,
+ * приведённого за этот стол, — своего, а мастер — любого. Чужой или посторонний персонаж
+ * молча не принимается: запись уйдёт от имени аккаунта.
+ */
+async function resolveSpeaker(auth, gameId, characterId, isGm) {
+  if (!isUuid(characterId)) return null;
+  const result = await pool.query(
+    `SELECT uc.id, uc.name, uc.user_id
+     FROM game_characters gc
+     INNER JOIN user_characters uc ON uc.id = gc.character_id
+     WHERE gc.game_id = $1 AND gc.character_id = $2
+     LIMIT 1`,
+    [gameId, characterId]
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  if (!isGm && row.user_id !== auth.userId) return null;
+  const name = normalizeShortText(row.name, 120);
+  return name ? { characterId: row.id, name } : null;
+}
+
+/** Формула как текст: принимается только то, что умеет бросить dice.rollFormula. */
+function sanitizeFormulaText(value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  try {
+    return dice.rollFormula(value).formula;
+  } catch (e) {
+    return '';
+  }
+}
+
+/**
+ * «Что бросить следом» у броска попадания: формула урона (или лечения), для универсального
+ * оружия — ещё и двуручная. В ленте автор видит кнопку «Урон» прямо под попаданием.
+ */
+function sanitizeFollowUp(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const formula = sanitizeFormulaText(raw.formula);
+  if (!formula) return null;
+  const out = { kind: raw.kind === 'healing' ? 'healing' : 'damage', formula };
+  const twoHanded = sanitizeFormulaText(raw.formulaTwoHanded);
+  if (twoHanded) out.formulaTwoHanded = twoHanded;
+  const detail = normalizeShortText(raw.detail, 500);
+  if (detail) out.detail = detail;
+  return out;
+}
+
+/**
  * Бросок кубиков: формула пересчитывается сервером (dice.rollFormula),
  * клиентский результат не принимается вовсе.
  */
@@ -1338,13 +1676,14 @@ function eventForViewer(event, viewer) {
   const p = event.payload || {};
   return {
     ...event,
-    payload: { formula: p.formula, label: p.label || null, mode: p.mode || null, visibility: 'secret', hidden: true }
+    payload: { formula: p.formula, label: p.label || null, mode: p.mode || null, speaker: p.speaker || null, visibility: 'secret', hidden: true }
   };
 }
 
 async function createRollEvent(auth, gameId, data) {
-  await getMyMembership(auth, gameId);
+  const { isGm } = await getMyMembership(auth, gameId);
   const payload = data && typeof data === 'object' ? data : {};
+  const speaker = await resolveSpeaker(auth, gameId, payload.characterId, isGm);
   const label = normalizeShortText(payload.label, 120);
   const visibility = normalizeRollVisibility(payload);
   const isPrivate = visibility !== 'all';
@@ -1383,6 +1722,7 @@ async function createRollEvent(auth, gameId, data) {
       visibility
     };
   }
+  if (speaker) eventPayload.speaker = speaker;
 
   const actorName = await getUserDisplayName(auth.userId);
   return insertTableEvent({
@@ -1400,8 +1740,9 @@ async function createRollEvent(auth, gameId, data) {
  * Все броски внутри действия тоже считает сервер.
  */
 async function createActionEvent(auth, gameId, data) {
-  await getMyMembership(auth, gameId);
+  const { isGm } = await getMyMembership(auth, gameId);
   const payload = data && typeof data === 'object' ? data : {};
+  const speaker = await resolveSpeaker(auth, gameId, payload.characterId, isGm);
 
   const actionType = normalizeShortText(payload.actionType, 20);
   if (!ACTION_TYPES.has(actionType)) {
@@ -1471,21 +1812,33 @@ async function createActionEvent(auth, gameId, data) {
   // Видимость, как у обычного броска: всем, мастеру (и бросавшему) или секретно (только мастеру).
   const visibility = normalizeRollVisibility(payload);
   const actorName = await getUserDisplayName(auth.userId);
+  const eventPayload = {
+    actionType,
+    source,
+    target: target || null,
+    detail: detail || null,
+    // Имя персонажа в строке «… атакует …»: проверенное по столу главнее присланного текстом.
+    character: (speaker && speaker.name) || character || null,
+    spellLevel,
+    rolls,
+    visibility
+  };
+  if (speaker) eventPayload.speaker = speaker;
+  // Кнопка «Урон» под попаданием — только если попадание в этом действии действительно бросали.
+  const followUp = rolls.some((r) => r.kind === 'hit') ? sanitizeFollowUp(payload.followUp) : null;
+  if (followUp) eventPayload.followUp = followUp;
+  // Статья заклинания в справочнике — чтобы по клику в ленте раскрыть его описание.
+  if (actionType === 'spell') {
+    // Адреса статей бывают и кириллицей («огненный-шар-205»): буквы, цифры, дефис, подчёркивание.
+    const slug = normalizeShortText(payload.spellSlug, 120);
+    if (/^[\p{L}\p{N}][\p{L}\p{N}_-]*$/u.test(slug)) eventPayload.spellSlug = slug;
+  }
   return insertTableEvent({
     gameId,
     type: 'action',
     actorUserId: auth.userId,
     actorName,
-    payload: {
-      actionType,
-      source,
-      target: target || null,
-      detail: detail || null,
-      character: character || null,
-      spellLevel,
-      rolls,
-      visibility
-    },
+    payload: eventPayload,
     isPrivate: visibility !== 'all'
   });
 }
@@ -1495,7 +1848,8 @@ async function createActionEvent(auth, gameId, data) {
  * переводы строк сохраняются, видно всем за столом.
  */
 async function createChatEvent(auth, gameId, data) {
-  await getMyMembership(auth, gameId);
+  const { isGm } = await getMyMembership(auth, gameId);
+  const speaker = await resolveSpeaker(auth, gameId, data && typeof data === 'object' ? data.characterId : null, isGm);
   const raw = data && typeof data === 'object' && typeof data.text === 'string' ? data.text : '';
   const text = raw.replace(/\r\n?/g, '\n').trim().slice(0, CHAT_MAX_LENGTH);
   if (!text) {
@@ -1507,8 +1861,98 @@ async function createChatEvent(auth, gameId, data) {
     type: 'chat',
     actorUserId: auth.userId,
     actorName,
-    payload: { text },
+    payload: speaker ? { text, speaker } : { text },
     isPrivate: false
+  });
+}
+
+/* --- Лента: удалить запись, скрыть её от игроков --- */
+
+async function getLiveEventRow(client, gameId, eventId) {
+  const id = Number(eventId);
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    throw createHttpError(400, 'Invalid event id');
+  }
+  const result = await client.query(
+    `SELECT id, game_id, session_id, type, actor_user_id, actor_name, payload, is_private, created_at
+     FROM table_events
+     WHERE id = $1 AND game_id = $2 AND deleted_at IS NULL
+     LIMIT 1
+     FOR UPDATE`,
+    [id, gameId]
+  );
+  if (!result.rows[0]) {
+    throw createHttpError(404, 'Event not found');
+  }
+  return result.rows[0];
+}
+
+async function withEventTransaction(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const out = await fn(client);
+    await client.query('COMMIT');
+    return out;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Удалить запись ленты. Мастер — любую; игрок — только своё сообщение чата
+ * (броски и действия игрок убрать не может: иначе неудачный бросок можно «спрятать»).
+ * Запись помечается удалённой и больше нигде не показывается.
+ */
+async function deleteTableEvent(auth, gameId, eventId) {
+  const { isGm } = await getMyMembership(auth, gameId);
+  return withEventTransaction(async (client) => {
+    const row = await getLiveEventRow(client, gameId, eventId);
+    const ownChat = row.type === 'chat' && row.actor_user_id === auth.userId;
+    if (!isGm && !ownChat) {
+      throw createHttpError(403, 'Only the GM can delete this entry');
+    }
+    await client.query(
+      'UPDATE table_events SET deleted_at = now(), deleted_by = $2 WHERE id = $1',
+      [row.id, auth.userId]
+    );
+    return { id: Number(row.id), gameId };
+  });
+}
+
+/**
+ * Мастер скрывает запись от игроков (её продолжают видеть мастер и автор) или
+ * возвращает обратно ту, что скрыл сам. Изначально приватные броски так не раскрываются.
+ */
+async function setTableEventHidden(auth, gameId, eventId, hidden) {
+  const { isGm } = await getMyMembership(auth, gameId);
+  if (!isGm) {
+    throw createHttpError(403, 'Only the GM can hide feed entries');
+  }
+  return withEventTransaction(async (client) => {
+    const row = await getLiveEventRow(client, gameId, eventId);
+    const payload = row.payload && typeof row.payload === 'object' ? { ...row.payload } : {};
+    if (hidden) {
+      if (row.is_private) return mapEventRow(row);
+      payload.hiddenByGm = true;
+      payload.visibilityBeforeHide = payload.visibility || null;
+      payload.visibility = 'gm';
+    } else {
+      if (!row.is_private || payload.hiddenByGm !== true) return mapEventRow(row);
+      if (payload.visibilityBeforeHide) payload.visibility = payload.visibilityBeforeHide;
+      else delete payload.visibility;
+      delete payload.hiddenByGm;
+      delete payload.visibilityBeforeHide;
+    }
+    const result = await client.query(
+      `UPDATE table_events SET is_private = $2, payload = $3::jsonb WHERE id = $1
+       RETURNING id, game_id, session_id, type, actor_user_id, actor_name, payload, is_private, created_at`,
+      [row.id, Boolean(hidden), JSON.stringify(payload)]
+    );
+    return mapEventRow(result.rows[0]);
   });
 }
 
@@ -1540,7 +1984,7 @@ async function listTableEvents(auth, gameId, query = {}) {
     ? Math.min(rawLimit, EVENTS_MAX_LIMIT)
     : EVENTS_PAGE_LIMIT;
 
-  const conditions = ['game_id = $1'];
+  const conditions = ['game_id = $1', 'deleted_at IS NULL'];
   const values = [gameId];
 
   if (!isGm) {
@@ -1581,12 +2025,20 @@ module.exports = {
   DEFAULT_SCENE_STATE,
   deepMerge,
   mergeScenePatch,
+  mergeForPublish,
+  mergeTokensForPublish,
+  deleteTableEvent,
+  setTableEventHidden,
+  deepEqual,
+  tokenLifeMark,
   sanitizeToken,
   sanitizeDrawing,
   applyDrawingOps,
   normalizeSceneState,
   getGameCharacterSheet,
   updateGameCharacterSheet,
+  uploadGameCharacterPortrait,
+  deleteGameCharacterPortrait,
   filterPublishedStateForPlayer,
   getTabletopBundle,
   createScene,

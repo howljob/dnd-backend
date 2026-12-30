@@ -548,11 +548,145 @@ async function kickMembership(auth, membershipId) {
   return mapMembershipRow(updatedMembership);
 }
 
+/**
+ * Создатель игры (или администратор) меняет роль участника стола: назначает мастером или
+ * возвращает в игроки. Мастер у стола один: прежний мастер при назначении нового становится
+ * игроком. Всё — в одной транзакции с блокировкой состава, чтобы два назначения не разошлись.
+ */
+async function setMembershipRole(auth, membershipId, data) {
+  if (!auth || !isUuid(auth.userId)) {
+    throw createHttpError(401, 'Unauthorized');
+  }
+
+  if (!isUuid(membershipId)) {
+    throw createHttpError(400, 'Invalid membership id');
+  }
+
+  const role = data && typeof data.role === 'string' ? data.role.trim().toLowerCase() : '';
+
+  if (!ALLOWED_REQUESTED_ROLES.includes(role)) {
+    throw createHttpError(400, 'Invalid role');
+  }
+
+  const membership = await getMembershipById(membershipId);
+
+  if (!membership) {
+    throw createHttpError(404, 'Membership not found');
+  }
+
+  if (auth.role !== 'admin' && auth.userId !== membership.creator_id) {
+    throw createHttpError(403, 'Only the game creator can change roles');
+  }
+
+  if (membership.status !== 'approved') {
+    throw createHttpError(400, 'Only an approved member can change role');
+  }
+
+  if (membership.member_role === role) {
+    return mapMembershipRow(membership);
+  }
+
+  let demotedGm = null;
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query(
+      `SELECT id, user_id, member_role, status
+       FROM game_memberships
+       WHERE game_id = $1
+       FOR UPDATE`,
+      [membership.game_id]
+    );
+    const current = locked.rows.find((row) => row.id === membership.id);
+
+    if (!current || current.status !== 'approved') {
+      throw createHttpError(400, 'Only an approved member can change role');
+    }
+
+    if (role === 'gm') {
+      // Прежний мастер уступает место: сначала он становится игроком (мастер у стола один).
+      demotedGm = locked.rows.find(
+        (row) => row.id !== membership.id && row.member_role === 'gm' && row.status === 'approved'
+      ) || null;
+
+      if (demotedGm) {
+        await client.query(
+          "UPDATE game_memberships SET member_role = 'player', updated_at = now() WHERE id = $1",
+          [demotedGm.id]
+        );
+      }
+    } else {
+      const approvedPlayers = locked.rows.filter(
+        (row) => row.member_role === 'player' && row.status === 'approved'
+      ).length;
+
+      if (approvedPlayers >= membership.max_players) {
+        throw createHttpError(409, 'No player slots available');
+      }
+    }
+
+    await client.query(
+      'UPDATE game_memberships SET member_role = $2, updated_at = now() WHERE id = $1',
+      [membership.id, role]
+    );
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+
+    if (error.code === '23505') {
+      throw createHttpError(409, 'Approved GM already exists');
+    }
+
+    throw error;
+  } finally {
+    client.release();
+  }
+
+  await recordActivityEvent({
+    actorUserId: auth.userId,
+    eventType: 'game.member_role_changed',
+    entityType: 'game',
+    entityId: membership.game_id,
+    payload: {
+      userId: membership.user_id,
+      role,
+      demotedUserId: demotedGm ? demotedGm.user_id : null
+    }
+  });
+
+  // Уведомления тем, чью роль поменяли (самому себе — не шлём).
+  const notify = async (userId, newRole) => {
+    if (userId === auth.userId) return;
+    await createNotification({
+      userId,
+      actorUserId: auth.userId,
+      type: 'game_role_changed',
+      entityType: 'game',
+      entityId: membership.game_id,
+      payload: {
+        gameTitle: membership.game_title,
+        role: newRole
+      }
+    });
+  };
+
+  await notify(membership.user_id, role);
+
+  if (demotedGm) {
+    await notify(demotedGm.user_id, 'player');
+  }
+
+  const updatedMembership = await getMembershipById(membershipId);
+  return mapMembershipRow(updatedMembership);
+}
+
 module.exports = {
   listMembershipsByGameId,
   joinGame,
   approveMembership,
   rejectMembership,
   cancelMembership,
-  kickMembership
+  kickMembership,
+  setMembershipRole
 };

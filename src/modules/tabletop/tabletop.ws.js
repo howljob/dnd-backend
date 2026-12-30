@@ -15,6 +15,7 @@ function verifyWsToken(token) {
 }
 
 let notifyTabletopGameImpl = null;
+let notifyTabletopCharactersImpl = null;
 
 function attachTabletopWs(httpServer) {
   const wss = new WebSocket.Server({ noServer: true });
@@ -98,12 +99,28 @@ function attachTabletopWs(httpServer) {
     }
   }
 
+  /** Запись ленты изменилась (скрыта / возвращена): тем, кому она видна, — новая версия, остальным — «убрать». */
+  function broadcastEventUpdate(gameId, event) {
+    const set = subscribersByGame.get(gameId);
+    if (!set) return;
+    for (const client of set) {
+      if (client.ws.readyState !== WebSocket.OPEN) continue;
+      if (event.isPrivate && !client.isGm && client.userId !== event.actorUserId) {
+        client.ws.send(JSON.stringify({ type: 'eventDeleted', id: event.id }));
+        continue;
+      }
+      const item = tabletopService.eventForViewer(event, { isGm: client.isGm });
+      client.ws.send(JSON.stringify({ type: 'eventUpdated', item }));
+    }
+  }
+
   /** Служебный кадр всем подписчикам игры (без записи в ленту) — например, пинг на карте. */
-  function broadcastFrame(gameId, frame) {
+  function broadcastFrame(gameId, frame, exceptClient = null) {
     const set = subscribersByGame.get(gameId);
     if (!set) return;
     const text = JSON.stringify(frame);
     for (const client of set) {
+      if (client === exceptClient) continue;
       if (client.ws.readyState === WebSocket.OPEN) client.ws.send(text);
     }
   }
@@ -120,12 +137,15 @@ function attachTabletopWs(httpServer) {
   });
 
   notifyTabletopGameImpl = (gameId) => broadcastBundle(gameId);
+  // Список персонажей стола изменился (привели/убрали персонажа, сменили портрет) —
+  // клиенты перечитывают его сами.
+  notifyTabletopCharactersImpl = (gameId) => broadcastFrame(gameId, { type: 'charactersChanged' });
 
   wss.on('connection', (ws) => {
     // T6.5: токен НЕ принимается в query-строке (утекал в логи прокси и историю
     // браузера). Авторизация — только первым кадром {type:'auth', token}.
-    /** @type {{ ws: import('ws'), userId: string, gameId: string | null, isGm: boolean }} */
-    const client = { ws, userId: '', gameId: null, isGm: false };
+    /** @type {{ ws: import('ws'), userId: string, gameId: string | null, isGm: boolean, displayName: string, measuring: boolean }} */
+    const client = { ws, userId: '', gameId: null, isGm: false, displayName: '', measuring: false };
 
     // 5 секунд на auth-кадр, иначе соединение закрывается.
     const authDeadline = setTimeout(() => {
@@ -205,7 +225,8 @@ function attachTabletopWs(httpServer) {
             label: msg.label,
             mode: msg.mode,
             private: msg.private,
-            visibility: msg.visibility
+            visibility: msg.visibility,
+            characterId: msg.characterId
           });
           broadcastEvent(client.gameId, event);
           return;
@@ -218,7 +239,10 @@ function attachTabletopWs(httpServer) {
             target: msg.target,
             detail: msg.detail,
             character: msg.character,
+            characterId: msg.characterId,
             spellLevel: msg.spellLevel,
+            spellSlug: msg.spellSlug,
+            followUp: msg.followUp,
             rolls: msg.rolls,
             visibility: msg.visibility,
             private: msg.private
@@ -239,14 +263,54 @@ function attachTabletopWs(httpServer) {
             x: Math.round(x),
             y: Math.round(y),
             userId: client.userId,
-            name
+            name,
+            // Сцена, на которой поставлен пинг: мастер может смотреть не ту сцену, где игроки.
+            sceneId: isUuid(msg.sceneId) ? msg.sceneId : null
           });
           return;
         }
 
+        // Линейка «на лету»: пока участник тянет линейку, её видят все остальные за столом
+        // (с именем того, кто мерит). Нигде не хранится; пустой список точек — «линейку убрали».
+        if (msg.type === 'measure' && client.gameId) {
+          const points = Array.isArray(msg.points)
+            ? msg.points
+              .filter((p) => p && Number.isFinite(Number(p.x)) && Number.isFinite(Number(p.y)))
+              .slice(0, 8)
+              .map((p) => ({ x: Math.round(Number(p.x)), y: Math.round(Number(p.y)) }))
+            : [];
+          if (points.length >= 2 && !client.displayName) {
+            client.displayName = await tabletopService.getUserDisplayName(client.userId);
+          }
+          client.measuring = points.length >= 2;
+          broadcastFrame(client.gameId, {
+            type: 'measure',
+            userId: client.userId,
+            name: client.displayName || '',
+            sceneId: isUuid(msg.sceneId) ? msg.sceneId : null,
+            points: points.length >= 2 ? points : []
+          }, client);
+          return;
+        }
+
         if (msg.type === 'chat' && client.gameId) {
-          const event = await tabletopService.createChatEvent(auth, client.gameId, { text: msg.text });
+          const event = await tabletopService.createChatEvent(auth, client.gameId, { text: msg.text, characterId: msg.characterId });
           broadcastEvent(client.gameId, event);
+          return;
+        }
+
+        // Удалить запись ленты (мастер — любую, игрок — своё сообщение чата): у всех она пропадает.
+        if (msg.type === 'deleteEvent' && client.gameId) {
+          const removed = await tabletopService.deleteTableEvent(auth, client.gameId, msg.eventId);
+          broadcastFrame(client.gameId, { type: 'eventDeleted', id: removed.id });
+          return;
+        }
+
+        // Мастер скрыл запись от игроков или вернул её: кому запись видна — получают её новую версию,
+        // остальным она удаляется из ленты.
+        if (msg.type === 'hideEvent' && client.gameId) {
+          const event = await tabletopService.setTableEventHidden(auth, client.gameId, msg.eventId, msg.hidden !== false);
+          broadcastEventUpdate(client.gameId, event);
           return;
         }
 
@@ -282,6 +346,10 @@ function attachTabletopWs(httpServer) {
       if (!client.gameId) return;
       const { gameId, userId } = client;
       removeSubscriber(gameId, client);
+      // Участник пропал посреди измерения — его линейка у остальных убирается.
+      if (client.measuring) {
+        broadcastFrame(gameId, { type: 'measure', userId, name: '', sceneId: null, points: [] });
+      }
       // T6.6: обрыв соединения участника — событие в ленту (если это была
       // его последняя вкладка). Мастер и так может двигать любой токен
       // (patchSceneState для GM не ограничен владельцем).
@@ -308,7 +376,14 @@ function notifyTabletopGame(gameId) {
   return Promise.resolve();
 }
 
+function notifyTabletopCharacters(gameId) {
+  if (typeof notifyTabletopCharactersImpl === 'function') {
+    notifyTabletopCharactersImpl(gameId);
+  }
+}
+
 module.exports = {
   attachTabletopWs,
-  notifyTabletopGame
+  notifyTabletopGame,
+  notifyTabletopCharacters
 };

@@ -1,5 +1,5 @@
 const tabletopService = require('./tabletop.service');
-const { notifyTabletopGame } = require('./tabletop.ws');
+const { notifyTabletopGame, notifyTabletopCharacters } = require('./tabletop.ws');
 
 function handleError(res, error) {
   if ([400, 401, 403, 404, 409].includes(error.statusCode)) {
@@ -196,8 +196,10 @@ async function listGameFiles(req, res) {
 
 async function deleteGameFile(req, res) {
   try {
-    const result = await tabletopService.deleteGameFile(req.auth, req.params.gameId, req.params.fileId);
-    await notifyTabletopGame(req.params.gameId);
+    const { affectedGameIds = [], ...result } = await tabletopService.deleteGameFile(req.auth, req.params.gameId, req.params.fileId);
+    // Файл мог стоять в сценах других игр мастера — их столы тоже получают обновление.
+    const gameIds = new Set([req.params.gameId, ...affectedGameIds]);
+    await Promise.all(Array.from(gameIds).map((id) => notifyTabletopGame(id)));
     return res.status(200).json({ ok: true, ...result });
   } catch (error) {
     return handleError(res, error);
@@ -220,6 +222,38 @@ async function getGameCharacterSheet(req, res) {
   }
 }
 
+async function uploadGameCharacterPortrait(req, res) {
+  try {
+    const item = await tabletopService.uploadGameCharacterPortrait(
+      req.auth,
+      req.params.gameId,
+      req.params.characterId,
+      req.file
+    );
+    // Портрет виден на токене и в списке персонажей стола — всем за столом уходит обновление.
+    await notifyTabletopGame(req.params.gameId);
+    notifyTabletopCharacters(req.params.gameId);
+    return res.status(200).json({ ok: true, item });
+  } catch (error) {
+    return handleError(res, error);
+  }
+}
+
+async function deleteGameCharacterPortrait(req, res) {
+  try {
+    const item = await tabletopService.deleteGameCharacterPortrait(
+      req.auth,
+      req.params.gameId,
+      req.params.characterId
+    );
+    await notifyTabletopGame(req.params.gameId);
+    notifyTabletopCharacters(req.params.gameId);
+    return res.status(200).json({ ok: true, item });
+  } catch (error) {
+    return handleError(res, error);
+  }
+}
+
 async function listGameCharacters(req, res) {
   try {
     const items = await tabletopService.listGameCharacters(req.auth, req.params.gameId);
@@ -235,6 +269,7 @@ async function listGameCharacters(req, res) {
 async function addGameCharacter(req, res) {
   try {
     const row = await tabletopService.addGameCharacter(req.auth, req.params.gameId, req.body);
+    notifyTabletopCharacters(req.params.gameId);
     return res.status(201).json({
       ok: true,
       link: row
@@ -268,6 +303,7 @@ async function removeGameCharacter(req, res) {
       req.params.gameId,
       req.params.linkId
     );
+    notifyTabletopCharacters(req.params.gameId);
     return res.status(200).json({
       ok: true,
       ...result
@@ -291,6 +327,8 @@ module.exports = {
   uploadFile,
   listGameFiles,
   deleteGameFile,
+  uploadGameCharacterPortrait,
+  deleteGameCharacterPortrait,
   getGameCharacterSheet,
   updateGameCharacterSheet,
   listGameCharacters,

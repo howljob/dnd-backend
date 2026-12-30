@@ -5,6 +5,8 @@ const pool = require('../../db/pool');
 const characterSheet = require('./character-sheet');
 const portraitStorage = require('./portrait-storage');
 const metricsService = require('../metrics/metrics.service');
+const sceneTokenImages = require('../tabletop/scene-token-images');
+const { getGameMasterUserId } = require('../games/game-master');
 
 const SALT_ROUNDS = 10;
 // T3.5: файловые аватары
@@ -586,16 +588,49 @@ async function deleteCharacter(auth, characterId) {
   );
 
   if (existing.portrait_path) {
+    // Персонаж удалён — у его токенов на столах картинка портрета убирается.
+    await syncTokenPortraits(existing.portrait_path, null);
     await portraitStorage.deletePortraitFile(existing.portrait_path);
   }
 
   return { ok: true };
 }
 
+/**
+ * Портрет сменился или удалён: токены этого персонажа на столах получают новую картинку
+ * (иначе у них оставался бы адрес уже стёртого файла), открытые столы — обновление.
+ * Сбой здесь не должен ломать саму смену портрета.
+ */
+async function syncTokenPortraits(oldPath, newPath) {
+  if (!oldPath) return;
+  try {
+    const gameIds = await sceneTokenImages.replaceTokenImageUrl(
+      portraitStorage.portraitUrl(oldPath),
+      newPath ? portraitStorage.portraitUrl(newPath) : null
+    );
+    if (gameIds.length) {
+      // Подключаем сокет стола здесь, а не в начале файла: стол сам подключает этот сервис.
+      const { notifyTabletopGame, notifyTabletopCharacters } = require('../tabletop/tabletop.ws');
+      await Promise.all(gameIds.map((id) => notifyTabletopGame(id)));
+      gameIds.forEach((id) => notifyTabletopCharacters(id));
+    }
+  } catch (error) {
+    console.error('token portrait sync failed', error);
+  }
+}
+
 /** T5.2: загрузка портрета файлом (multer, uploads/portraits). */
 async function uploadCharacterPortrait(auth, characterId, file) {
   const existing = await getOwnedCharacterRow(auth, characterId);
+  return setCharacterPortraitRow(existing, file);
+}
 
+/**
+ * Поставить портрет по уже проверенной строке user_characters (владелец — row.user_id).
+ * Общий путь для владельца и мастера игры, который правит лист игрока за столом
+ * (tabletop.service.uploadGameCharacterPortrait — права проверяет он).
+ */
+async function setCharacterPortraitRow(existing, file) {
   if (!file || !file.buffer) {
     throw createHttpError(400, 'Portrait file is required');
   }
@@ -612,15 +647,20 @@ async function uploadCharacterPortrait(auth, characterId, file) {
      SET portrait_path = $3, sheet = $4, notes = $5, updated_at = now()
      WHERE id = $1 AND user_id = $2
      RETURNING ${CHARACTER_COLUMNS}`,
-    [characterId, auth.userId, name, sheet || {}, notes || null]
+    [existing.id, existing.user_id, name, sheet || {}, notes || null]
   );
+  if (!result.rows[0]) {
+    await portraitStorage.deletePortraitFile(name);
+    throw createHttpError(404, 'Character not found');
+  }
 
+  await syncTokenPortraits(existing.portrait_path, name);
   if (existing.portrait_path) {
     await portraitStorage.deletePortraitFile(existing.portrait_path);
   }
 
-  // T5.7: после загрузки файла проверяем приближение к лимиту хранилища.
-  await metricsService.maybeRecordStorageLimitApproach(auth.userId);
+  // T5.7: после загрузки файла проверяем приближение к лимиту хранилища владельца персонажа.
+  await metricsService.maybeRecordStorageLimitApproach(existing.user_id);
 
   return mapCharacterRow(result.rows[0]);
 }
@@ -628,7 +668,11 @@ async function uploadCharacterPortrait(auth, characterId, file) {
 /** T5.2: удаление портрета (и легаси data-URL, если остался). */
 async function deleteCharacterPortrait(auth, characterId) {
   const existing = await getOwnedCharacterRow(auth, characterId);
+  return clearCharacterPortraitRow(existing);
+}
 
+/** Убрать портрет по уже проверенной строке user_characters (см. setCharacterPortraitRow). */
+async function clearCharacterPortraitRow(existing) {
   const { sheet, notes } = parseSheetColumn(existing);
   if (sheet && sheet.legacyPortrait) {
     delete sheet.legacyPortrait;
@@ -639,9 +683,13 @@ async function deleteCharacterPortrait(auth, characterId) {
      SET portrait_path = NULL, sheet = $3, notes = $4, updated_at = now()
      WHERE id = $1 AND user_id = $2
      RETURNING ${CHARACTER_COLUMNS}`,
-    [characterId, auth.userId, sheet || {}, notes || null]
+    [existing.id, existing.user_id, sheet || {}, notes || null]
   );
+  if (!result.rows[0]) {
+    throw createHttpError(404, 'Character not found');
+  }
 
+  await syncTokenPortraits(existing.portrait_path, null);
   if (existing.portrait_path) {
     await portraitStorage.deletePortraitFile(existing.portrait_path);
   }
@@ -813,6 +861,8 @@ async function getRatingSessionContext(auth, sessionId) {
     [auth.userId, sessionId]
   );
   const ratedIds = new Set(ratedResult.rows.map((row) => row.target_user_id));
+  // «Мастер» в оценках — мастер стола, а не создатель игры.
+  const masterId = await getGameMasterUserId(session.game_id, session.creator_id);
 
   return {
     session: {
@@ -827,7 +877,7 @@ async function getRatingSessionContext(auth, sessionId) {
       .map((row) => ({
         id: row.id,
         displayName: row.display_name,
-        isMaster: row.id === session.creator_id,
+        isMaster: row.id === masterId,
         alreadyRated: ratedIds.has(row.id)
       }))
   };
@@ -879,7 +929,7 @@ async function submitRating(auth, data) {
   }
 
   // Роль контекста выводится из факта: мастер игры получает оценку «как мастер».
-  const contextRole = targetUserId === session.creator_id ? 'gm' : 'player';
+  const contextRole = targetUserId === (await getGameMasterUserId(session.game_id, session.creator_id)) ? 'gm' : 'player';
 
   try {
     await pool.query(
@@ -1294,6 +1344,8 @@ module.exports = {
   deleteCharacter,
   uploadCharacterPortrait,
   deleteCharacterPortrait,
+  setCharacterPortraitRow,
+  clearCharacterPortraitRow,
   getOwnedCharacterRow,
   parseSheetColumn,
   mapCharacterRow,

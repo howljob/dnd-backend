@@ -1,5 +1,6 @@
 const pool = require('../../db/pool');
 const { recordActivityEvent } = require('../community/community-activity.service');
+const { isGameMaster } = require('./game-master');
 
 const ALLOWED_LANGUAGES = ['ru', 'en'];
 const ALLOWED_PLAYER_LEVELS = ['beginner', 'intermediate', 'advanced'];
@@ -560,13 +561,36 @@ async function updateGame(auth, id, data) {
     throw createHttpError(404, 'Game not found');
   }
 
-  if (auth.role !== 'admin' && auth.userId !== existingGame.creator_id) {
+  // Саму игру (название, описание, места…) правит её создатель; анкету стола ведёт мастер стола.
+  const isAdmin = auth.role === 'admin';
+  const isCreator = auth.userId === existingGame.creator_id;
+  const isMaster = await isGameMaster(auth, existingGame.id, existingGame.creator_id);
+
+  if (!isAdmin && !isCreator && !isMaster) {
     throw createHttpError(403, 'Forbidden');
+  }
+
+  const updates = pickUpdatableFields(data);
+
+  if (Object.prototype.hasOwnProperty.call(updates, 'tableProfile') && !isMaster) {
+    // Форма создателя может прислать анкету без изменений вместе с другими полями — это не правка.
+    const currentProfile = normalizeTableProfile(existingGame.table_profile);
+    const nextProfile = normalizeTableProfile(updates.tableProfile);
+
+    if (JSON.stringify(currentProfile) !== JSON.stringify(nextProfile)) {
+      throw createHttpError(403, 'Only the game master can edit the table profile');
+    }
+
+    delete updates.tableProfile;
+  }
+
+  if (!isAdmin && !isCreator && Object.keys(updates).some((field) => field !== 'tableProfile')) {
+    throw createHttpError(403, 'Only the game creator can edit the game');
   }
 
   const mergedData = {
     ...mapGameRowToEditableData(existingGame),
-    ...pickUpdatableFields(data)
+    ...updates
   };
 
   const validatedData = validateGameData(mergedData, { requireStatusId: true });
